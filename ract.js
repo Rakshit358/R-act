@@ -30,23 +30,9 @@ function createDOM(fiber) {
       ? document.createTextNode("")
       : document.createElement(fiber.type);
 
-  // returns true for all props which are not children , for each child it recursively builds it
-  const isProperty = (key) => key !== "children";
-
-  Object.keys(fiber.props)
-    .filter(isProperty)
-    .forEach((name) => {
-      dom[name] = fiber.props[name];
-    });
+  updateDom(dom, {}, fiber.props);
 
   return dom;
-}
-
-function commitRoot() {
-  deletions.forEach(commitWork);
-  commitWork(wipRoot.child);
-  currentRoot = wipRoot;
-  wipRoot = null;
 }
 
 const isEvent = (key) => key.startsWith("on");
@@ -63,6 +49,20 @@ function updateDom(dom, prevProps, nextProps) {
       dom.removeEventListener(eventType, prevProps[name]);
     });
 
+  Object.keys(prevProps)
+    .filter(isProperty)
+    .filter(isGone(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = "";
+    });
+
+  Object.keys(nextProps)
+    .filter(isProperty)
+    .filter(isNew(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = nextProps[name];
+    });
+
   Object.keys(nextProps)
     .filter(isEvent)
     .filter(isNew(prevProps, nextProps))
@@ -70,6 +70,13 @@ function updateDom(dom, prevProps, nextProps) {
       const eventType = name.toLowerCase().substring(2);
       dom.addEventListener(eventType, nextProps[name]);
     });
+}
+
+function commitRoot() {
+  deletions.forEach(commitWork);
+  commitWork(wipRoot.child);
+  currentRoot = wipRoot;
+  wipRoot = null;
 }
 
 function commitWork(fiber) {
@@ -92,8 +99,8 @@ function commitWork(fiber) {
     updateDom(fiber.dom, fiber.alternate.props, fiber.props);
   }
 
-  commitWork(domParent.child);
-  commitWork(domParent.sibling);
+  commitWork(fiber.child);
+  commitWork(fiber.sibling);
 }
 
 function commitDeletion(fiber, domParent) {
@@ -134,78 +141,135 @@ function workLoop(deadline) {
   }
 
   requestIdleCallback(workLoop);
+}
 
-  function performUnitOfWork(fiber) {
-    const isFunctionComponent = fiber.type instanceof Function;
+requestIdleCallback(workLoop);
 
-    if (isFunctionComponent) {
-      updateFunctionComponent(fiber);
-    } else {
-      updateHostComponent(fiber);
-    }
+function performUnitOfWork(fiber) {
+  const isFunctionComponent = fiber.type instanceof Function;
 
-    if (fiber.child) {
-      return fiber.child;
-    }
-
-    let nextFiber = fiber;
-    while (nextFiber) {
-      if (nextFiber.sibling) {
-        return nextFiber.sibling;
-      }
-      nextFiber = nextFiber.parent;
-    }
+  if (isFunctionComponent) {
+    updateFunctionComponent(fiber);
+  } else {
+    updateHostComponent(fiber);
   }
 
-  function updateFunctionComponent(fiber) {
-    const children = [fiber.type(fiber.props)];
-    reconcileChildren(fiber, children);
+  if (fiber.child) {
+    return fiber.child;
   }
 
-  function useState(initial) {}
-
-  function updateHostComponent(fiber) {
-    if (!fiber.dom) {
-      fiber.dom = createDOM(fiber);
+  let nextFiber = fiber;
+  while (nextFiber) {
+    if (nextFiber.sibling) {
+      return nextFiber.sibling;
     }
-    reconcileChildren(fiber, fiber.props.children);
-  }
-
-  function reconcileChildren(wipFiber, elements) {
-    let index = 0;
-    let oldFiber = wipFiber.alternate && wipFiber.alternate.child;
-
-    let prevSibling = null;
-
-    while (index < elements.length || oldFiber != null) {
-      const element = elements[index];
-      let newFiber = null;
-
-      const sameType = oldFiber && element && element.type == oldFiber.type;
-
-      if (sameType) {
-        newFiber = {
-          type: oldFiber.type,
-          props: element.props,
-          dom: oldFiber.dom,
-          parent: wipFiber,
-          alternate: oldFiber,
-          effectTag: "UPDATE",
-        };
-      }
-      if (element && !sameType) {
-        newFiber = {
-          type: element.type,
-          props: element.props,
-          dom: null,
-          parent: wipFiber,
-          alternate: null,
-          effectTag: "PLACEMENT",
-        };
-      }
-      if (oldFiber && !sameType) {
-        (oldFiber.effectTag = "DELETION"), deletions.push(oldFiber);
-      }
-    }
+    nextFiber = nextFiber.parent;
   }
 }
+
+let wipFiber = null;
+let hookIndex = null;
+
+function updateFunctionComponent(fiber) {
+  wipFiber = fiber;
+  hookIndex = 0;
+  wipFiber.hooks = [];
+
+  const children = [fiber.type(fiber.props)];
+  reconcileChildren(fiber, children);
+}
+
+function useState(initial) {
+  const oldHook =
+    wipFiber.alternate &&
+    wipFiber.alternate.hooks &&
+    wipFiber.alternate.hooks[hookIndex];
+
+  const hook = {
+    state: oldHook ? oldHook.state : initial,
+    queue: [],
+  };
+
+  const actions = oldHook ? oldHook.queue : [];
+  actions.forEach((action) => {
+    hook.state = typeof action === "function" ? action(hook.state) : action;
+  });
+
+  const setState = (action) => {
+    hook.queue.push(action);
+    wipRoot = {
+      dom: currentRoot.dom,
+      props: currentRoot.props,
+      alternate: currentRoot,
+    };
+    nextUnitOfWork = wipRoot;
+    deletions = [];
+  };
+
+  wipFiber.hooks.push(hook);
+  hookIndex++;
+  return [hook.state, setState];
+}
+
+function updateHostComponent(fiber) {
+  if (!fiber.dom) {
+    fiber.dom = createDOM(fiber);
+  }
+  reconcileChildren(fiber, fiber.props.children);
+}
+function reconcileChildren(wipFiber, elements) {
+  let index = 0;
+  let oldFiber = wipFiber.alternate && wipFiber.alternate.child;
+  let prevSibling = null;
+
+  while (index < elements.length || oldFiber != null) {
+    const element = elements[index];
+    let newFiber = null;
+
+    const sameType = oldFiber && element && element.type == oldFiber.type;
+
+    if (sameType) {
+      newFiber = {
+        type: oldFiber.type,
+        props: element.props,
+        dom: oldFiber.dom,
+        parent: wipFiber,
+        alternate: oldFiber,
+        effectTag: "UPDATE",
+      };
+    } else if (element && !sameType) {
+      newFiber = {
+        type: element.type,
+        props: element.props,
+        dom: null,
+        parent: wipFiber,
+        alternate: null,
+        effectTag: "PLACEMENT",
+      };
+    } else if (oldFiber && !sameType) {
+      oldFiber.effectTag = "DELETION";
+      deletions.push(oldFiber);
+    }
+
+    if (oldFiber) {
+      oldFiber = oldFiber.sibling;
+    }
+
+    if (newFiber) {
+      if (index === 0) {
+        wipFiber.child = newFiber;
+      } else {
+        prevSibling.sibling = newFiber;
+      }
+      prevSibling = newFiber;
+    }
+
+    index++;
+  }
+}
+
+const ract = {
+  createElement,
+  render,
+  useState,
+};
